@@ -42,6 +42,7 @@ Defaults:
 - `BUFFER_FLUSH_RETRY_BASE_DELAY_MS=50`
 - Backoff schedule: 50ms -> 100ms -> 200ms, plus up to 50% jitter
 - `STORAGE_APPEND_TIMEOUT_MS=1000` per append attempt
+- `BUFFER_FLUSH_RETRY_BUDGET_MS=750` total wall-clock per batch — whichever of `MAX_RETRIES` or this budget trips first ends the batch (see the flush-worker head-of-line note below)
 
 Retry only transient statuses:
 
@@ -55,7 +56,8 @@ Do not retry non-transient statuses such as `InvalidArgument`, `PermissionDenied
 Metrics:
 
 - `write_buffer_dropped_total{reason="buffer_full"}` — point dropped before entering the buffer
-- `write_buffer_dropped_total{reason="max_retries"}` — point dropped after retry exhaustion
+- `write_buffer_dropped_total{reason="max_retries"}` — point dropped after retry-count exhaustion
+- `write_buffer_dropped_total{reason="retry_budget"}` — point dropped after the per-batch wall-clock retry budget expired
 - `write_buffer_dropped_total{reason="non_retryable"}` — point dropped after non-retryable gRPC error
 - `write_buffer_flush_failures_total{reason,status}` — failed flush attempts or batches
 - `write_buffer_flush_retries_total{status}` — retry attempts
@@ -82,6 +84,7 @@ Required dependencies:
 - `go.opentelemetry.io/otel`
 - `go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc`
 - `google.golang.org/grpc`
+- `gopkg.in/yaml.v3` (synthetic scenario files)
 
 ---
 
@@ -126,7 +129,8 @@ Implementation details:
 - Convert `[]model.DataPoint` to `[]*storagev1.DataPoint` on each `Append`.
 - Add the `otelgrpc` unary client interceptor.
 - Propagate W3C TraceContext when a parent context exists.
-- For UDP/synthetic sources with no inbound request context, start from the component context and create normal root traces if tracing is configured.
+
+**Tracing stance for Phase 2**: the `otelgrpc` interceptor stays wired so every gRPC call still injects/forwards `traceparent` headers — this satisfies the CLAUDE.md rule that context propagation must never be skipped, and it costs effectively nothing. Phase 2 does **not** stand up trace *collection*: no OTLP exporter, no collector in compose, and no per-point spans. The global `TracerProvider` is left at its default no-op until a later phase adds an exporter. When a provider is configured later, trace at **batch** granularity (one span per flush), never per data point. For UDP/synthetic sources with no inbound request context, the flush worker starts from the component context — a real root span only materializes once a provider exists.
 
 Metrics:
 
@@ -196,6 +200,8 @@ Flush implementation:
 - On permanent failure, add `len(batch)` to `write_buffer_dropped_total`.
 - Log batch size, attempt count, gRPC status, and elapsed time.
 
+**Head-of-line blocking — bound the total retry budget.** Phase 2 runs a single flush worker, so while a batch is in its retry/backoff cycle the worker is *not* draining `ch`. With `STORAGE_APPEND_TIMEOUT_MS=1000` and a `50→100→200ms` backoff over 3 retries, a flapping storage backend can stall the drain for ~3.5s — during which the bounded channel fills and `Write` sheds to `buffer_full`. This is at-most-once working as designed, but it must be a *deliberate* bound, not an emergent one. Cap the **total wall-clock retry budget per batch** (`BUFFER_FLUSH_RETRY_BUDGET_MS`, default `750`) and abandon the batch when the budget is exhausted even if retries remain — so a slow backend degrades into bounded drops rather than an unbounded drain stall. The per-attempt timeout and per-batch budget are independent ceilings; whichever trips first ends the batch. `BUFFER_FLUSH_CONCURRENCY > 1` (deferred) would relieve this, but the budget cap is required regardless.
+
 Metrics:
 
 - `write_buffer_depth`
@@ -243,8 +249,9 @@ Parsing details:
 
 Sample-rate behavior:
 
-- For counters and timers, store `value / sample_rate` when sample rate is present.
-- For gauges, keep the raw value.
+- For **counters (`c`)** only, store `value / sample_rate` when sample rate is present. A sampled count of 1 at `@0.5` represents 2 true events, so scaling up reconstructs the estimated true count.
+- For **gauges (`g`)**, keep the raw value — a gauge is a current-state reading, sampling doesn't change its magnitude.
+- For **timers (`ms`)**, keep the raw value — **do not** divide by sample rate. Sample rate on a timer reduces the *number of observations* transmitted, not the magnitude of each one; dividing a latency by `sample_rate` would fabricate a larger latency. Micius stores raw per-observation values (not pre-aggregated distributions), so the only correct action is to keep each sampled `ms` value unscaled. The lost observation *weight* has no home in the current schema and is intentionally dropped in Phase 2.
 - Reject sample rates `<= 0` or `> 1`.
 
 Tag behavior:
@@ -276,49 +283,149 @@ Metrics:
 
 ### `internal/adapter/synthetic.go`
 
-Generates synthetic time series for smoke testing the full pipeline without external dependencies.
+This is the project's **primary workload source**, not a test fixture. Because real production metrics are unavailable, the synthetic adapter has to produce signals worth alerting on and, later, worth an agent reasoning about. It is a deterministic, scenario-driven generator: declarative seasonality, correlated series, and a timeline of injectable anomalies — each anomaly carrying a **ground-truth label** so Phase 3 alerting and the future agentic layer can be *scored* against known incidents.
+
+Determinism is a hard requirement: a fixed `Seed` plus a fixed scenario must reproduce the exact same series and the exact same anomaly timeline on every run. Value generation is a pure function of `(series, t)` — no shared mutable state between goroutines — so correlated drivers and regimes are reproducible without locking.
 
 Config:
 
 ```go
 type SyntheticConfig struct {
-    Enabled  bool
-    Metrics  []MetricSpec
+    Enabled      bool
+    Seed         int64    // fixed seed → reproducible runs
+    ScenarioPath string   // optional YAML scenario; empty → built-in default scenario
+    Scenario     Scenario // parsed from ScenarioPath, or the built-in default
 }
 
-type MetricSpec struct {
-    Name       string
-    Tags       map[string]string
-    Amplitude  float64
-    Noise      float64
-    PeriodSec  float64
-    IntervalMs int
+type Scenario struct {
+    Name    string
+    Groups  []CorrelationGroup // shared drivers; series reference a group by name
+    Series  []SeriesSpec
+    Regimes []Regime           // anomaly timeline; each entry is a ground-truth label
 }
+
+type SeriesSpec struct {
+    Name        string
+    Tags        map[string]string
+    IntervalMs  int             // per-series emit cadence (default SYNTHETIC_INTERVAL_MS)
+    Baseline    float64         // mean value
+    Seasonality []Seasonality   // summed seasonal components (diurnal, weekly, …)
+    NoiseStdDev float64         // gaussian noise as a fraction of Baseline
+    GroupRef    string          // optional: CorrelationGroup this series follows
+}
+
+type Seasonality struct {
+    PeriodSec float64           // 86400 = diurnal, 604800 = weekly
+    Amplitude float64
+    PhaseSec  float64           // horizontal shift, lets correlated series lead/lag
+}
+
+type CorrelationGroup struct {
+    Name      string
+    PeriodSec float64           // period of the shared driver signal
+    Amplitude float64
+    Strength  float64           // 0..1 — how strongly members track the driver
+}
+
+type Regime struct {
+    Label       string          // stable id emitted as ground truth, e.g. "disk-fill-1"
+    Type        RegimeType      // spike | level_shift | drift | flatline | gap
+    Target      string          // SeriesSpec.Name (or GroupRef) affected
+    StartSec    float64         // offset from generator start
+    DurationSec float64
+    Magnitude   float64         // interpretation depends on Type (see below)
+}
+
+type RegimeType string
+
+const (
+    RegimeSpike      RegimeType = "spike"       // transient additive bump for the window
+    RegimeLevelShift RegimeType = "level_shift" // additive offset held for the window
+    RegimeDrift      RegimeType = "drift"       // linear ramp 0 → Magnitude over the window
+    RegimeFlatline   RegimeType = "flatline"    // hold last value constant (stuck sensor)
+    RegimeGap        RegimeType = "gap"         // emit no points during the window (missing data)
+)
 ```
+
+Value generation — a pure function of `(SeriesSpec, t)`:
+
+```text
+base(t)   = Baseline + Σ Amplitudeᵢ · sin(2π·(t − PhaseSecᵢ) / PeriodSecᵢ)
+driver(t) = Strength · Amplitude · sin(2π·t / PeriodSec)   // 0 if no GroupRef
+noise(t)  = NoiseStdDev · Baseline · randn(seed, series, t)
+raw(t)    = base(t) + driver(t) + noise(t)
+value(t)  = applyRegimes(raw(t), t)
+```
+
+Regime semantics (`applyRegimes` walks the timeline; a series may have several, overlapping is allowed):
+
+| Type | Effect during `[StartSec, StartSec+DurationSec)` |
+|------|--------------------------------------------------|
+| `spike` | `value += Magnitude` (use a short duration for a transient blip) |
+| `level_shift` | `value += Magnitude` for the whole window, then returns to baseline |
+| `drift` | `value += Magnitude · (t − StartSec) / DurationSec` (linear ramp) |
+| `flatline` | emit the value sampled at `StartSec`, ignoring `base`/`noise` |
+| `gap` | emit nothing — the series goes dark, exercising missing-data handling |
 
 Defaults:
 
 - `SYNTHETIC_ENABLED=true`
-- `SYNTHETIC_INTERVAL_MS=1000`
-- hardcoded default metric set for smoke testing
+- `SYNTHETIC_SEED=42`
+- `SYNTHETIC_INTERVAL_MS=1000` (per-series default when `SeriesSpec.IntervalMs` is unset)
+- `SYNTHETIC_SCENARIO_PATH` unset → a built-in default scenario ships in-binary: a few correlated host series with diurnal seasonality and one `level_shift` and one `spike` regime, so `make up` produces something alertable with zero config.
 
-Value generation:
+Example scenario YAML (`scenarios/disk-fills-up.yaml`):
 
-```text
-v = amplitude * sin(2*pi*t/period) + noise * amplitude * randn()
+```yaml
+name: disk-fills-up
+groups:
+  - name: host-load
+    period_sec: 86400
+    amplitude: 20
+    strength: 0.7
+series:
+  - name: disk.used_percent
+    tags: { host: web-01, region: us-east-1 }
+    baseline: 45
+    noise_std_dev: 0.02
+    group_ref: host-load
+    seasonality:
+      - { period_sec: 86400, amplitude: 5 }
+  - name: cpu.load
+    tags: { host: web-01, region: us-east-1 }
+    baseline: 30
+    noise_std_dev: 0.05
+    group_ref: host-load
+regimes:
+  - label: disk-fill-1
+    type: drift
+    target: disk.used_percent
+    start_sec: 120
+    duration_sec: 600   # ramps disk from 45% toward 90% over 10 min
+    magnitude: 45
+  - label: cpu-spike-1
+    type: spike
+    target: cpu.load
+    start_sec: 300
+    duration_sec: 30
+    magnitude: 60
 ```
 
 Runtime behavior:
 
-- `Run(ctx context.Context) error` starts one goroutine per metric spec.
-- Each goroutine ticks at `IntervalMs`.
-- Use the tick timestamp for `TimestampNs`.
-- On `ErrBufferFull`, increment a synthetic drop counter and continue.
+- `Run(ctx context.Context) error` parses the scenario (file or built-in), then starts one goroutine per `SeriesSpec`.
+- Each goroutine ticks at its `IntervalMs`; the tick timestamp is `TimestampNs`.
+- Group drivers are pure functions of `t` — no inter-goroutine coordination needed for correlation.
+- A regime that is currently active sets `scenario_active{scenario,type}=1` and increments `synthetic_anomaly_injected_total{type,series}` on each emitted point inside its window; `gap` regimes suppress emission entirely.
+- On `ErrBufferFull`, increment the synthetic drop counter and continue.
+- Ground-truth labels (`Regime.Label`, type, target, window) are logged at scenario start at INFO so the active incident timeline is recoverable from logs alone — this is the eval oracle the agentic phase will read.
 
 Metrics:
 
 - `synthetic_points_emitted_total{metric}`
 - `synthetic_dropped_total{metric,reason}`
+- `scenario_active{scenario,type}` — gauge, `1` while a regime of that type is in its window
+- `synthetic_anomaly_injected_total{type,series}` — counter of points emitted under an active regime
 
 ---
 
@@ -365,7 +472,7 @@ Do not hardcode service addresses.
 ### `internal/adapter/dogstatsd_test.go`
 
 - `TestDogStatsDParse`: table-driven tests for gauge, counter, timer, tags, sample rate, and timestamp.
-- `TestDogStatsDParseSampleRate`: counters/timers are scaled by sample rate, gauges are not.
+- `TestDogStatsDParseSampleRate`: only counters (`c`) are scaled by sample rate; timers (`ms`) and gauges (`g`) keep the raw value.
 - `TestDogStatsDParseInvalid`: missing `:`, missing `|`, empty metric name, unsupported type, invalid sample rate, bare tag.
 - `TestDogStatsDMultiLinePacket`: one UDP packet with multiple lines produces multiple points.
 
@@ -373,6 +480,9 @@ Do not hardcode service addresses.
 
 - `TestSyntheticEmits`: start adapter, read from a stub buffer, assert points are emitted within deadline.
 - `TestSyntheticDropsOnBufferFull`: stub buffer returns `ErrBufferFull`; assert adapter continues and increments drop metrics.
+- `TestSyntheticDeterministic`: same `Seed` + scenario produces an identical value sequence across two runs (value generation is a pure function of `(series, t)`).
+- `TestScenarioYAMLParse`: a scenario YAML round-trips into `Scenario`/`SeriesSpec`/`Regime` structs with expected fields.
+- `TestRegimeApplication`: table-driven over `spike`/`level_shift`/`drift`/`flatline`/`gap` — assert the value (or emission, for `gap`) inside the window matches the regime semantics and returns to baseline after.
 
 ### `internal/adapter/integration_test.go` (`//go:build integration`)
 
@@ -398,10 +508,13 @@ Additions for ingestion:
 | `BUFFER_FLUSH_INTERVAL_MS` | `500` | Flush interval for partial batches |
 | `BUFFER_FLUSH_MAX_RETRIES` | `3` | Max retry attempts per batch |
 | `BUFFER_FLUSH_RETRY_BASE_DELAY_MS` | `50` | Base exponential backoff delay |
+| `BUFFER_FLUSH_RETRY_BUDGET_MS` | `750` | Total wall-clock retry budget per batch — bounds flush-worker head-of-line stall |
 | `BUFFER_SHUTDOWN_DRAIN_TIMEOUT_MS` | `10000` | Best-effort shutdown drain budget |
 | `STORAGE_APPEND_TIMEOUT_MS` | `1000` | Timeout per storage append attempt |
 | `SYNTHETIC_ENABLED` | `true` | Enable synthetic data generator |
-| `SYNTHETIC_INTERVAL_MS` | `1000` | Emit interval for each synthetic metric |
+| `SYNTHETIC_SEED` | `42` | Fixed RNG seed — reproducible series and anomaly timeline |
+| `SYNTHETIC_SCENARIO_PATH` | — | YAML scenario file; unset uses the built-in default scenario |
+| `SYNTHETIC_INTERVAL_MS` | `1000` | Default per-series emit interval when `IntervalMs` is unset |
 
 ---
 
@@ -466,6 +579,21 @@ The realistic production scenario is multiple ingestion instances flushing concu
 ```
 
 This is deferred. It requires Docker Compose changes and is more meaningful once Phase 3 query verification exists.
+
+---
+
+## Deferred Hardening (Known Gaps)
+
+These were identified during planning and **deliberately deferred** out of Phase 2 to keep the phase focused on the write path and the synthetic simulation engine. Each is a real production concern, scoped to a later pass (Phase 2.5) rather than silently omitted. None of them block the Phase 2 gate.
+
+| Gap | Why it matters | Deferred plan |
+|-----|----------------|---------------|
+| **Kernel UDP receive drops** | A single-reader UDP listener overflows the socket buffer *below* userspace under load — `dogstatsd_packets_received_total` cannot count what `recvfrom` never returns, so the loss is invisible. Ironic for an observability platform. | Set a large `SO_RCVBUF`, expose a `dogstatsd_udp_receive_errors_total` / buffer-size gauge scraped from `/proc/net/udp`, and consider `SO_REUSEPORT` with a reader pool. |
+| **Liveness / readiness endpoints** | "Production-like" + compose healthchecks want `/healthz` and `/readyz` distinct from `/metrics`. `WaitReady` already produces the readiness signal. | Add `/healthz` (process up) and `/readyz` (storage reachable) to the metrics HTTP server; wire compose `healthcheck`. |
+| **Ingest-lag / freshness metric** | The headline SLO for a metrics platform is data staleness — time from point creation to successful append — which `flush_duration` does not capture. | Add a `write_buffer_ingest_lag_seconds` histogram measured at flush success (`now − point.TimestampNs`). |
+| **Series cardinality guard** | Unbounded series cardinality is the classic metrics-platform cost/blowup failure mode; nothing in ingestion bounds it today. | Add a `max_series` limiter with `write_buffer_dropped_total{reason="cardinality"}`. |
+
+> The two **correctness** issues found in review — counter-only sample-rate scaling (`ms`/`g` stay raw) and the bounded per-batch retry budget — are **not** in this table: they are fixed inline in Phase 2 (see the DogStatsD sample-rate and flush-implementation sections), not deferred.
 
 ---
 
