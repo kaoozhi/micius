@@ -24,7 +24,7 @@ type StorageClient interface {
 // - hold storagev1.StorageServiceClient
 // - optionally hold metric collectors or a small metrics struct
 type Client struct {
-	conn grpc.ClientConn
+	conn *grpc.ClientConn
 	stub storagev1.StorageServiceClient
 }
 
