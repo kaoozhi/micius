@@ -102,47 +102,28 @@ impl ChunkIndex {
                 .collect();
         }
 
-        let mut filters_iter = tag_filters.iter();
-        let Some((first_key, first_val)) = filters_iter.next() else {
-            return vec![];
-        };
-        let Some(first_set) = self.tag_index.get(&(first_key.clone(), first_val.clone())) else {
+        let mut filter_sets: Vec<&HashSet<SeriesId>> = Vec::new();
+        for (tag_key, tag_val) in tag_filters {
+            match self.tag_index.get(&(tag_key.clone(), tag_val.clone())) {
+                None => return vec![],
+                Some(set) => filter_sets.push(set),
+            }
+        }
+
+        filter_sets.sort_unstable_by_key(|set| set.len());
+
+        let Some((smallest, rest)) = filter_sets.split_first() else {
             return vec![];
         };
 
-        let mut candidate_ids: HashSet<SeriesId> = first_set
+        smallest
             .iter()
             .copied()
+            .filter(|id| rest.iter().all(|s| s.contains(id)))
             .filter(|id| {
                 self.series_registry
                     .get(id)
                     .is_some_and(|sk| sk.metric_name == metric)
-            })
-            .collect();
-
-        if candidate_ids.is_empty() {
-            return vec![];
-        }
-
-        for (tag_key, tag_val) in filters_iter {
-            match self.tag_index.get(&(tag_key.clone(), tag_val.clone())) {
-                None => return vec![],
-                Some(set) => {
-                    candidate_ids.retain(|id| set.contains(id));
-                    if candidate_ids.is_empty() {
-                        return vec![];
-                    }
-                }
-            }
-        }
-
-        candidate_ids
-            .into_iter()
-            .filter(|id| {
-                let Some(sk) = self.series_registry.get(id) else {
-                    return false;
-                };
-                sk.metric_name == metric
             })
             .collect()
     }
