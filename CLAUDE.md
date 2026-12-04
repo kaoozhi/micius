@@ -523,3 +523,15 @@ End-to-end scenario must pass without manual intervention:
 3. Alert worker detects the threshold breach within two evaluation cycles
 4. Webhook delivery worker delivers exactly one webhook to the test receiver
 5. Resubmitting the same alert does not produce a duplicate delivery (idempotency check)
+
+---
+
+## Agent skills
+
+### Issue tracker
+
+Issues live as local markdown under `.scratch/<feature>/`. See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.

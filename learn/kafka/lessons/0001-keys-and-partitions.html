@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lesson 1 — A partition is a log: watch keys find their partition</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<main>
+<header>
+  <div class="kicker">Kafka for Micius · Lesson 1 · ~25 min</div>
+  <h1>A partition is a log: watch keys find their partition</h1>
+  <p class="subtitle">Your win today: a Kafka broker running in your Compose file, and proof — with your own eyes — that the same key always lands on the same partition.</p>
+</header>
+
+<h2>The one idea</h2>
+
+<p>You already built this. Your WAL is an append-only file where each entry gets a sequence number, and you split it into 16 shards so writes run in parallel. A Kafka <strong>topic</strong> is the same shape: it is split into <strong>partitions</strong>, and each partition is an append-only log where every record gets the next <strong>offset</strong><a class="cite" href="https://kafka.apache.org/44/design/design/#consumer-position">[1]</a>.</p>
+
+<p>Which partition does a record go to? Its <strong>key</strong> decides:</p>
+
+<p class="key-idea">“Events with the same event key … are written to the same partition, and Kafka guarantees that any consumer of a given topic-partition will always read that partition's events in exactly the same order as they were written.”<a class="cite" href="https://kafka.apache.org/44/getting-started/introduction/">[2]</a></p>
+
+<p>Two consequences to hold on to:</p>
+<ul>
+  <li><strong>Order is per partition, not per topic.</strong> Records on different partitions have no order relative to each other.</li>
+  <li><strong>An offset only means something inside its partition.</strong> Partition 0 and partition 3 both have an offset 0.</li>
+</ul>
+
+<p class="aside">For example, three agents keyed onto a 4-partition topic (which partition each key hashes to is decided by Kafka, not by you):</p>
+<div class="log"><span class="label">partition 0</span><span class="cell b">0 agent-b</span><span class="cell b">1 agent-b</span><span class="tail">→ next offset 2</span></div>
+<div class="log"><span class="label">partition 1</span><span class="tail">(empty)</span></div>
+<div class="log"><span class="label">partition 2</span><span class="cell a">0 agent-a</span><span class="cell c">1 agent-c</span><span class="cell a">2 agent-a</span><span class="cell a">3 agent-a</span><span class="tail">→ next offset 4</span></div>
+<div class="log"><span class="label">partition 3</span><span class="tail">(empty)</span></div>
+<p class="aside">Two keys can share a partition (agent-a and agent-c). One key never spreads over two.</p>
+
+<h3>Why Micius cares</h3>
+<p>The plan keys every Ingest batch by <strong>agent id</strong>. That is this lesson's rule applied: each agent's batches stay in order on one partition, and the topic's 16 partitions are the most consumers that can work in parallel later.</p>
+
+<h2>Do it</h2>
+
+<p>You run every command. Copy them, but read each flag before you press enter.</p>
+
+<ol class="steps">
+  <li>
+    <p><strong>Add a broker to <code>docker-compose.yml</code>.</strong> The official image documents a single-node KRaft setup<a class="cite" href="https://hub.docker.com/r/apache/kafka">[3]</a>. Adapt it as a service named <code>kafka</code>, pinning the current release, <code>apache/kafka:4.4.0</code><a class="cite" href="https://kafka.apache.org/quickstart">[4]</a>:</p>
+<pre><code>kafka:
+  image: apache/kafka:4.4.0
+  environment:
+    KAFKA_NODE_ID: 1
+    KAFKA_PROCESS_ROLES: broker,controller
+    KAFKA_LISTENERS: PLAINTEXT://localhost:9092,CONTROLLER://localhost:9093
+    KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+    KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+    KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+    KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+    KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+    KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+    KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    KAFKA_NUM_PARTITIONS: 3</code></pre>
+    <p class="aside">One node plays both roles: <code>broker</code> stores data, <code>controller</code> manages cluster metadata (KRaft — no ZooKeeper). The listeners only answer on <code>localhost</code> inside the container, which is enough today because every command runs <em>inside</em> it. Your Go consumer will need a second listener — that's a later lesson.</p>
+    <p>Then: <code>docker compose up -d kafka</code></p>
+  </li>
+
+  <li>
+    <p><strong>Create a topic with 4 partitions.</strong> The CLI scripts live in <code>/opt/kafka/bin</code> inside the image<a class="cite" href="https://hub.docker.com/r/apache/kafka">[3]</a>.</p>
+<pre><code>docker compose exec kafka /opt/kafka/bin/kafka-topics.sh \
+  --bootstrap-server localhost:9092 \
+  --create --topic lesson1 --partitions 4
+
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh \
+  --bootstrap-server localhost:9092 \
+  --describe --topic lesson1</code></pre>
+    <p>In the describe output, find the partition count and one line per partition.</p>
+  </li>
+
+  <li>
+    <p><strong>Produce keyed records.</strong> The console producer splits each line into key and value when <code>parse.key=true</code>; the separator is set by <code>key.separator</code><a class="cite" href="https://github.com/apache/kafka/blob/4.0/tools/src/main/java/org/apache/kafka/tools/ConsoleProducer.java">[5]</a>.</p>
+<pre><code>docker compose exec -it kafka /opt/kafka/bin/kafka-console-producer.sh \
+  --bootstrap-server localhost:9092 --topic lesson1 \
+  --property parse.key=true --property key.separator=:</code></pre>
+    <p>Type these lines, one per enter, then <kbd>Ctrl-C</kbd>:</p>
+<pre><code>agent-a:batch-1
+agent-b:batch-1
+agent-c:batch-1
+agent-a:batch-2
+agent-b:batch-2
+agent-a:batch-3</code></pre>
+  </li>
+
+  <li>
+    <div class="predict"><strong>Predict before you look.</strong> Write down: (a) how many distinct partitions the three <code>agent-a</code> records will be on; (b) the offsets of <code>agent-a</code>'s three records; (c) whether the output will list records in exactly the order you typed them.</div>
+  </li>
+
+  <li>
+    <p><strong>Read everything back</strong>, printing partition, offset and key next to each value<a class="cite" href="https://github.com/apache/kafka/blob/trunk/tools/src/main/java/org/apache/kafka/tools/consumer/ConsoleConsumerOptions.java">[6]</a>:</p>
+<pre><code>docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic lesson1 --from-beginning \
+  --formatter-property print.partition=true \
+  --formatter-property print.offset=true \
+  --formatter-property print.key=true</code></pre>
+    <p class="aside">Stop it with <kbd>Ctrl-C</kbd> — it waits for new records forever. If your version rejects <code>--formatter-property</code>, use <code>--property</code> instead (the older, now-deprecated name).</p>
+    <p>Check your predictions. Where the output order differs from your typing order, explain why using the rule above.</p>
+  </li>
+
+  <li>
+    <p><strong>Stretch.</strong> Produce one more line, <code>agent-a:batch-4</code>. Before reading back, predict its partition <em>and</em> its offset. Then verify.</p>
+  </li>
+</ol>
+
+<h2>Check yourself</h2>
+<p class="aside">Answer from memory — no scrolling up. Effortful recall is the point.</p>
+
+<div class="quiz" data-answer="2" data-explain="The key is hashed to choose the partition, so the same key maps to the same partition every time — as long as the partition count doesn't change.">
+  <p class="q">1. You produce two <code>agent-7</code> records an hour apart to the same topic. Where does the second one land?</p>
+  <button>Whichever partition is least busy</button>
+  <button>A freshly chosen random partition</button>
+  <button>The same partition as before</button>
+  <button>The partition with fewest records</button>
+</div>
+
+<div class="quiz" data-answer="0" data-explain="Kafka guarantees order only within a partition. Across partitions there is no ordering, which is why the console output can interleave differently from how you typed.">
+  <p class="q">2. A consumer reads all 4 partitions of a topic. Which ordering does Kafka guarantee?</p>
+  <button>Write order within each partition</button>
+  <button>Write order across the topic</button>
+  <button>Timestamp order across the topic</button>
+  <button>No ordering of any kind</button>
+</div>
+
+<div class="quiz" data-answer="3" data-explain="Each partition numbers its own records from 0. “Offset 5” only means something together with a partition number.">
+  <p class="q">3. An offset identifies…</p>
+  <button>The wall-clock time of the write</button>
+  <button>A record's position within the topic</button>
+  <button>The broker that stores the record</button>
+  <button>A record's position within its partition</button>
+</div>
+
+<div class="quiz" data-answer="1" data-explain="Same key → same partition → read in write order. Kafka does not deduplicate by key, and keys do not balance load — a hot agent makes a hot partition.">
+  <p class="q">4. Why does Micius key Ingest batches by agent id?</p>
+  <button>Kafka then deduplicates repeated agent batches</button>
+  <button>Each agent's batches stay in order</button>
+  <button>Consumers can then commit offsets faster</button>
+  <button>Every partition gets exactly equal load</button>
+</div>
+
+<div class="quiz" data-answer="2" data-explain="Events are not deleted after consumption; the topic's retention setting decides how long they stay. That is what makes replay possible — and what Micius's 24 h retention controls.">
+  <p class="q">5. A consumer reads a record. What happens to it on the broker?</p>
+  <button>Deleted once any consumer reads it</button>
+  <button>Moved into a separate archive topic</button>
+  <button>Kept until its retention limit passes</button>
+  <button>Deleted once every group reads it</button>
+</div>
+<p class="quiz-score"></p>
+
+<h2>Read next</h2>
+<p><strong>Primary source:</strong> <a href="https://kafka.apache.org/44/getting-started/introduction/">Apache Kafka — Introduction, “Main Concepts and Terminology”</a>. Ten minutes. Read it <em>after</em> the exercise — it will land much better now that you've seen it happen.</p>
+<p>Keep the <a href="../reference/kafka-cli.html">Kafka CLI cheat sheet</a> open while you work.</p>
+
+<div class="callout"><strong>Stuck, or something surprised you?</strong> Ask me — paste the output you got. Questions like “why did agent-c land with agent-a?” are exactly the right kind. When you're done, tell me your predictions vs. what you saw; that's how I decide what Lesson 2 covers.</div>
+
+<p class="aside">Sources: [1] <a href="https://kafka.apache.org/44/design/design/#consumer-position">Kafka Design — Consumer Position</a> · [2] <a href="https://kafka.apache.org/44/getting-started/introduction/">Kafka Introduction</a> · [3] <a href="https://hub.docker.com/r/apache/kafka">apache/kafka image</a> · [4] <a href="https://kafka.apache.org/quickstart">Kafka Quickstart</a> · [5] <a href="https://github.com/apache/kafka/blob/4.0/tools/src/main/java/org/apache/kafka/tools/ConsoleProducer.java">ConsoleProducer source</a> · [6] <a href="https://github.com/apache/kafka/blob/trunk/tools/src/main/java/org/apache/kafka/tools/consumer/ConsoleConsumerOptions.java">ConsoleConsumerOptions source</a></p>
+
+<nav class="lesson-nav"><span>Start of course</span><span>Next: consumer groups and lag (coming)</span></nav>
+</main>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

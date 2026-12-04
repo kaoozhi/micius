@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Kafka CLI cheat sheet</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<main>
+<header>
+  <div class="kicker">Kafka for Micius · Reference</div>
+  <h1>Kafka CLI cheat sheet</h1>
+  <p class="subtitle">Image <code>apache/kafka:4.4.0</code>, Compose service <code>kafka</code>. Scripts live in <code>/opt/kafka/bin</code>.</p>
+</header>
+
+<p>Prefix every command with:</p>
+<pre><code>docker compose exec kafka /opt/kafka/bin/</code></pre>
+<p class="aside">Add <code>-it</code> after <code>exec</code> for interactive tools (the console producer).</p>
+
+<h2>Topics</h2>
+<table>
+  <tr><th>Task</th><th>Command</th></tr>
+  <tr><td>Create</td><td><code>kafka-topics.sh --bootstrap-server localhost:9092 --create --topic T --partitions N</code></td></tr>
+  <tr><td>Describe</td><td><code>kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic T</code></td></tr>
+</table>
+
+<h2>Produce and consume</h2>
+<table>
+  <tr><th>Task</th><th>Command</th></tr>
+  <tr><td>Produce keyed lines <code>key:value</code></td><td><code>kafka-console-producer.sh --bootstrap-server localhost:9092 --topic T --property parse.key=true --property key.separator=:</code></td></tr>
+  <tr><td>Consume from start, show partition / offset / key</td><td><code>kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic T --from-beginning --formatter-property print.partition=true --formatter-property print.offset=true --formatter-property print.key=true</code></td></tr>
+</table>
+<p class="aside">Console consumer: <code>--formatter-property</code> is current; <code>--property</code> is the deprecated older name. Other formatter properties: <code>print.timestamp</code>, <code>print.headers</code>, <code>print.value</code>, <code>key.separator</code>. Producer defaults: <code>parse.key=false</code>, <code>key.separator</code> = tab.</p>
+
+<h2>Consumer groups <span class="aside">(Lesson 2)</span></h2>
+<table>
+  <tr><th>Task</th><th>Command</th></tr>
+  <tr><td>Lag per partition</td><td><code>kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group G</code><br><span class="aside">Columns: TOPIC · PARTITION · CURRENT-OFFSET · LOG-END-OFFSET · LAG · CONSUMER-ID · HOST · CLIENT-ID</span></td></tr>
+  <tr><td>Rewind a group (dry run)</td><td><code>kafka-consumer-groups.sh --bootstrap-server localhost:9092 --reset-offsets --group G --topic T --to-latest</code><br><span class="aside">Needs <code>--topic</code> or <code>--all-topics</code>. Dry run is the default; <code>--execute</code> applies it. Other targets (earliest, an offset, a time) — verified in Lesson 2.</span></td></tr>
+</table>
+
+<h2>Facts to remember</h2>
+<ul>
+  <li>Same key → same partition; order is guaranteed only within a partition.</li>
+  <li>An offset is a position inside one partition. A consumer's position is “the offset of the next message to consume”.</li>
+  <li>Reading does not delete. Retention decides how long records stay.</li>
+</ul>
+
+<p class="aside">Sources: <a href="https://kafka.apache.org/44/getting-started/introduction/">Introduction</a> · <a href="https://kafka.apache.org/44/design/design/#consumer-position">Consumer Position</a> · <a href="https://kafka.apache.org/44/operations/basic-kafka-operations/#managing-consumer-groups">Managing consumer groups</a> · <a href="https://hub.docker.com/r/apache/kafka">apache/kafka image</a></p>
+<p><a href="../lessons/0001-keys-and-partitions.html">← Lesson 1</a></p>
+</main>
+</body>
+</html>
